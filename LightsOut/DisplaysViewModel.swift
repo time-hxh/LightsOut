@@ -12,10 +12,25 @@ class DisplaysViewModel: ObservableObject {
     @Published var displays: [DisplayInfo] = []
     private var gammaService = GammaUpdateService()
     private var arrengementCache = DisplayArrangementCacheService()
+    private var isRecovering = false
+    
+    // Keep a strong reference so the C callback can safely reach us
+    private static var sharedInstance: DisplaysViewModel?
     
     init() {
+        DisplaysViewModel.sharedInstance = self
         fetchDisplays()
+        registerDisplayReconfigurationCallback()
     }
+    
+    deinit {
+        unregisterDisplayReconfigurationCallback()
+        if DisplaysViewModel.sharedInstance === self {
+            DisplaysViewModel.sharedInstance = nil
+        }
+    }
+    
+    // MARK: - Display list
     
     func fetchDisplays() {
         print("Fetching displays.")
@@ -44,7 +59,13 @@ class DisplaysViewModel: ObservableObject {
         // Ensuring the off/pending displays are not "deleted" - manually adding them to the new list.
         for display in displays {
             if display.state.isOff() || display.state == .pending {
-                display.isPrimary = false
+                // If this display ID is still present in the active list, it was re-enabled externally
+                if activeDisplays.contains(display.id) {
+                    display.state = .active
+                    display.isPrimary = (display.id == primaryDisplayID)
+                } else {
+                    display.isPrimary = false
+                }
                 new_displays.insert(display)
             }
         }
@@ -64,7 +85,19 @@ class DisplaysViewModel: ObservableObject {
         try! arrengementCache.cache()
     }
     
+    // MARK: - Disable / Enable
+    
+    /// Returns the number of displays that are currently in `.active` state.
+    private var activeDisplayCount: Int {
+        displays.filter { $0.state == .active }.count
+    }
+    
     func disconnectDisplay(display: DisplayInfo) throws(DisplayError) {
+        // P0: never allow turning off the last remaining active display
+        guard activeDisplayCount > 1 else {
+            throw DisplayError(msg: "Cannot disable the last active display.")
+        }
+        
         display.state = .pending
         var cid: CGDisplayConfigRef?
         let beginStatus = CGBeginDisplayConfiguration(&cid)
@@ -90,8 +123,12 @@ class DisplaysViewModel: ObservableObject {
 
     
     func disableDisplay(display: DisplayInfo) throws(DisplayError) {
-        display.state = .pending
+        // P0: never allow turning off the last remaining active display
+        guard activeDisplayCount > 1 else {
+            throw DisplayError(msg: "Cannot disable the last active display.")
+        }
         
+        display.state = .pending
         
         do {
             try mirrorDisplay(display)
@@ -119,11 +156,61 @@ class DisplaysViewModel: ObservableObject {
         }
         CGDisplayRestoreColorSyncSettings()
         CGRestorePermanentDisplayConfiguration()
+        // Refresh list after recovery so UI matches reality
+        fetchDisplays()
     }
     
     func unRegisterMirrors(display: DisplayInfo) {
         for mirror in display.mirroredTo {
             mirror.state = .active
+        }
+    }
+    
+    // MARK: - Display reconfiguration observer (P0)
+    
+    private func registerDisplayReconfigurationCallback() {
+        let userData = Unmanaged.passUnretained(self).toOpaque()
+        CGDisplayRegisterReconfigurationCallback(DisplaysViewModel.reconfigurationCallback, userData)
+    }
+    
+    private func unregisterDisplayReconfigurationCallback() {
+        let userData = Unmanaged.passUnretained(self).toOpaque()
+        CGDisplayRemoveReconfigurationCallback(DisplaysViewModel.reconfigurationCallback, userData)
+    }
+    
+    /// C callback – must be static / free function compatible
+    private static let reconfigurationCallback: CGDisplayReconfigurationCallBack = { displayID, flags, userInfo in
+        // Only react after the configuration change has finished
+        guard !flags.contains(.beginConfigurationFlag) else { return }
+        
+        guard let userInfo = userInfo else { return }
+        let viewModel = Unmanaged<DisplaysViewModel>.fromOpaque(userInfo).takeUnretainedValue()
+        
+        // Bounce to main queue and give the system a short moment to settle
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            viewModel.handleDisplayReconfiguration()
+        }
+    }
+    
+    /// Called whenever the system reports a display topology change
+    /// (hot-plug, unplug, lid close/open, sleep/wake, etc.)
+    private func handleDisplayReconfiguration() {
+        // Avoid re-entrancy while we are already recovering
+        guard !isRecovering else { return }
+        
+        fetchDisplays()
+        
+        let trulyActive = displays.filter { $0.state == .active }
+        let softwareDisabled = displays.filter { $0.state.isOff() }
+        
+        // Dangerous state: system has ≤ 1 usable display while we still hold
+        // software-disabled displays. Force recovery so the user is not left
+        // with a black / unreachable desktop.
+        if trulyActive.count <= 1 && !softwareDisabled.isEmpty {
+            print("[LightsOut] Dangerous display state detected (active=\(trulyActive.count), software-disabled=\(softwareDisabled.count)). Forcing recovery.")
+            isRecovering = true
+            resetAllDisplays()
+            isRecovering = false
         }
     }
     
