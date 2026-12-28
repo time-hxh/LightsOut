@@ -28,7 +28,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Set up the status item
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            button.image = NSImage(named: "MenubarIcon")
+            button.image = NSImage(named: "menubarIcon")
             button.action = #selector(handleClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
@@ -64,7 +64,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             popover.performClose(sender)
         } else {
             let contentView = MenuBarView().environmentObject(displaysViewModel)
-            popover.contentViewController = NSHostingController(rootView: contentView)
+            let hostingController = NSHostingController(rootView: contentView)
+            hostingController.sizingOptions = [.intrinsicContentSize, .preferredContentSize]
+            popover.contentViewController = hostingController
 
             if let button = statusItem.button {
                 popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)

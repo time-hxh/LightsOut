@@ -6,8 +6,6 @@
 import SwiftUI
 
 struct LoadingView: View {
-    @Binding var cachedHeight: CGFloat
-    @Binding var cachedWidth: CGFloat
     @Binding var isSpinning: Bool
 
     var body: some View {
@@ -27,7 +25,7 @@ struct LoadingView: View {
                 .foregroundColor(.white)
             Spacer()
         }
-        .frame(width: cachedWidth, height: cachedHeight)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.blue)
         .cornerRadius(8)
     }

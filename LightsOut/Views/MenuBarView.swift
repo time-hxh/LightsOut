@@ -9,28 +9,21 @@ struct MenuBarView: View {
     @EnvironmentObject var viewModel: DisplaysViewModel
     @State private var isLoading: Bool = false
     @State private var isSpinning: Bool = false
-    @State private var cachedHeight: CGFloat = 200
-    @State private var cachedWidth: CGFloat = 200
     @AppStorage("ShowStartupPrompt") private var showStartupPrompt: Bool = true
     
     var body: some View {
         ZStack {
-            if isLoading {
-                LoadingView(cachedHeight: $cachedHeight, cachedWidth: $cachedWidth, isSpinning: $isSpinning)
-            } else {
-                ContentView(isLoading: $isLoading)
-                    .environmentObject(viewModel)
-                    .background(
-                        GeometryReader { geometry in
-                            Color("Background")
-                                .onAppear {
-                                    cachedHeight = geometry.size.height
-                                    cachedWidth = geometry.size.width
-                                }
-                        }
-                    )
-                    .cornerRadius(8)
-            }
+            ContentView(isLoading: $isLoading)
+                .environmentObject(viewModel)
+                .allowsHitTesting(!isLoading)
+                .background(Color("Background"))
+                .cornerRadius(8)
+                .overlay {
+                    if isLoading {
+                        LoadingView(isSpinning: $isSpinning)
+                            .transition(.opacity)
+                    }
+                }
             // Custom Alert Overlay
             if showStartupPrompt {
                 CustomUserPrompt(
@@ -47,7 +40,7 @@ struct MenuBarView: View {
                 )
             }
         }
-        
+        .frame(width: 350)
         .animation(.snappy, value: isLoading)
     }
 }

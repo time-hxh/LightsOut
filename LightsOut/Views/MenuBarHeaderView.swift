@@ -55,16 +55,18 @@ struct MenuBarHeader: View {
                 Text("LightsOut!")
                     .font(.system(size: 24, weight: .bold, design: .rounded))
                     .foregroundColor(.purple)
+                    .lineLimit(1)
                 Text(randomText)
                     .font(.system(size: 14, weight: .medium, design: .rounded))
                     .foregroundColor(.gray)
+                    .fixedSize(horizontal: false, vertical: true)
                     .onAppear {
                         randomText = texts.randomElement()!
                     }
             }
             Spacer()
             VStack(spacing: 4) {
-                Image("MenubarIcon")
+                Image("menubarIcon")
                     .resizable()
                     .scaledToFit()
                     .frame(width: 43, height: 43)
