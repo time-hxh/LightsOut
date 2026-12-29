@@ -75,14 +75,8 @@ struct StatusButton: View {
                 try viewModel.disconnectDisplay(display: display)
             }
         } catch let error {
-            errorHandler.handle(error: error) {
-                viewModel.displays.remove(at: viewModel.displays.firstIndex(of: display)!)
-                viewModel.resetAllDisplays()
-                viewModel.fetchDisplays()
-            }
+            handleError(error)
         }
-        
-
     }
 
     private func handleShiftTap() {
@@ -93,11 +87,21 @@ struct StatusButton: View {
                 try viewModel.disableDisplay(display: display)
             }
         } catch let error {
+            handleError(error)
+        }
+    }
+
+    private func handleError(_ error: DisplayError) {
+        if error.requiresReset {
             errorHandler.handle(error: error) {
-                viewModel.displays.remove(at: viewModel.displays.firstIndex(of: display)!)
+                if let index = viewModel.displays.firstIndex(of: display) {
+                    viewModel.displays.remove(at: index)
+                }
                 viewModel.resetAllDisplays()
                 viewModel.fetchDisplays()
             }
+        } else {
+            errorHandler.handle(error: error)
         }
     }
 }

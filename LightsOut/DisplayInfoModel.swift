@@ -24,8 +24,8 @@ enum DisplayState {
 
 class DisplayInfo: ObservableObject, Identifiable, Hashable {
     let id: CGDirectDisplayID
-    let name: String
-    var isPrimary: Bool
+    @Published var name: String
+    @Published var isPrimary: Bool
     @Published var state: DisplayState {
         didSet {
             print("Display '\(name)' changed state to '\(state)'")

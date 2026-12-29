@@ -8,6 +8,7 @@ import Foundation
 import CoreGraphics
 
 struct DisplayError: Error, Identifiable {
-    var id: String { UUID().uuidString }
+    let id = UUID()
     var msg: String
+    var requiresReset: Bool = true
 }
