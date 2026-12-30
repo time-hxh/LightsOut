@@ -32,6 +32,7 @@ class DisplaysViewModel: ObservableObject {
     private var followupCheckWorkItem: DispatchWorkItem?
     private var safetyWatchdogTimer: Timer?
     private var lastUsableActiveIDs: Set<CGDirectDisplayID> = []
+    private var lastActiveHadExternal = false
     private var notificationObservers: [NSObjectProtocol] = []
     
     // Keep a strong reference so the C callback can safely reach us
@@ -42,7 +43,9 @@ class DisplaysViewModel: ObservableObject {
         fetchDisplays()
         registerDisplayReconfigurationCallback()
         registerSystemNotifications()
-        Self.logEvent("init: \(Self.describeDisplaySnapshot())")
+        let activeSummary = displays.filter { $0.state == .active }.map { "\($0.id)(\($0.name))" }
+        let disabledSummary = displays.filter { $0.state.isOff() }.map { "\($0.id)(\($0.name))" }
+        Self.logEvent("init: active=\(activeSummary) disabled=\(disabledSummary) \(Self.describeDisplaySnapshot())")
     }
     
     deinit {
@@ -85,12 +88,17 @@ class DisplaysViewModel: ObservableObject {
         
         // 1. Add all currently active, usable (non-placeholder) displays
         var usableActiveIDs: Set<CGDirectDisplayID> = []
+        var usableActiveHadExternal = false
         for displayID in activeDisplays {
-            guard CGDisplayIsOnline(displayID) != 0,
+            guard Self.isDisplayOnline(displayID),
                   !Self.isVirtualPlaceholderDisplay(displayID) else {
                 continue
             }
             usableActiveIDs.insert(displayID)
+            let isBuiltin = Self.isDisplayBuiltin(displayID)
+            if !isBuiltin {
+                usableActiveHadExternal = true
+            }
             let displayName = Self.resolveDisplayName(for: displayID)
             let isPrimary = (displayID == primaryDisplayID)
             if let existing = existingByID[displayID] {
@@ -103,16 +111,18 @@ class DisplaysViewModel: ObservableObject {
                     id: displayID,
                     name: displayName,
                     state: .active,
-                    isPrimary: isPrimary
+                    isPrimary: isPrimary,
+                    isBuiltin: isBuiltin
                 )
             }
         }
         lastUsableActiveIDs = usableActiveIDs
+        lastActiveHadExternal = usableActiveHadExternal
         
         // 2. Preserve off/pending displays already tracked in memory (unless re-enabled or lid closed)
         for display in displays where display.state.isOff() || display.state == .pending {
             guard updatedByID[display.id] == nil else { continue }
-            if CGDisplayIsBuiltin(display.id) != 0 && clamshellClosed {
+            if (display.isBuiltin || Self.isDisplayBuiltin(display.id)) && clamshellClosed {
                 continue
             }
             display.isPrimary = false
@@ -120,18 +130,20 @@ class DisplaysViewModel: ObservableObject {
         }
         
         // 3. Discover any disabled real physical displays via CGSGetDisplayList
-        //    (e.g. built-in display disabled prior to app launch or across topology changes)
+        //    (e.g. displays disabled prior to app launch or across topology changes)
         for displayID in knownDisplays where updatedByID[displayID] == nil && !activeSet.contains(displayID) {
-            if CGDisplayIsBuiltin(displayID) != 0 && clamshellClosed {
+            let isBuiltin = Self.isDisplayBuiltin(displayID)
+            if isBuiltin && clamshellClosed {
                 continue
             }
-            guard !Self.isVirtualPlaceholderDisplay(displayID) else { continue }
+            guard Self.isDiscoverableDisabledPhysicalDisplay(displayID) else { continue }
             let displayName = Self.resolveDisplayName(for: displayID)
             updatedByID[displayID] = DisplayInfo(
                 id: displayID,
                 name: displayName,
                 state: .disconnected,
-                isPrimary: false
+                isPrimary: false,
+                isBuiltin: isBuiltin
             )
         }
         
@@ -149,6 +161,26 @@ class DisplaysViewModel: ObservableObject {
         try! arrengementCache.cache()
     }
     
+    /// CoreGraphics `CGDisplayIs*` functions return `boolean_t` (`0` = false, `1` = true),
+    /// but return `-1` for invalid or temporarily absent display IDs (e.g. during clamshell
+    /// headless transitions). Always compare strictly against `1`.
+    private static func isDisplayActive(_ displayID: CGDirectDisplayID) -> Bool {
+        CGDisplayIsActive(displayID) == 1
+    }
+    
+    private static func isDisplayOnline(_ displayID: CGDirectDisplayID) -> Bool {
+        CGDisplayIsOnline(displayID) == 1
+    }
+    
+    private static func isDisplayBuiltin(_ displayID: CGDirectDisplayID) -> Bool {
+        CGDisplayIsBuiltin(displayID) == 1
+    }
+    
+    private static func displayInfoDictionary(for displayID: CGDirectDisplayID) -> [String: Any]? {
+        guard let createInfo = coreDisplayCreateInfoDictionary else { return nil }
+        return createInfo(displayID)?.takeRetainedValue() as? [String: Any]
+    }
+    
     /// Returns true for empty framebuffer slots or synthetic headless placeholder displays
     /// that WindowServer creates when all real physical displays are disconnected/disabled.
     private static func isVirtualPlaceholderDisplay(_ displayID: CGDirectDisplayID) -> Bool {
@@ -158,18 +190,13 @@ class DisplaysViewModel: ObservableObject {
         if vendor == 0 || vendor == UInt32.max || vendor == 0x756e6b6e || model == UInt32.max {
             return true
         }
-        if let createInfo = coreDisplayCreateInfoDictionary,
-           let dict = createInfo(displayID)?.takeRetainedValue() as? [String: Any] {
+        if let dict = displayInfoDictionary(for: displayID) {
             let isVirtual = (dict["kCGDisplayIsVirtualDevice"] as? Int ?? 0) != 0
             let isAirPlay = (dict["kCGDisplayIsAirPlay"] as? Int ?? 0) != 0
             if isVirtual && !isAirPlay {
                 return true
             }
-            if let uuid = dict["kCGDisplayUUID"] as? String,
-               uuid == "00000000-0000-0000-0000-000000000000" {
-                return true
-            }
-            if CGDisplayIsBuiltin(displayID) == 0 && !isAirPlay {
+            if !isDisplayBuiltin(displayID) && !isAirPlay {
                 let location = dict["IODisplayLocation"] as? String ?? ""
                 if location.isEmpty {
                     return true
@@ -177,6 +204,108 @@ class DisplaysViewModel: ObservableObject {
             }
         }
         return false
+    }
+    
+    /// Returns true when an inactive display from `CGSGetDisplayList` is backed by a real,
+    /// currently attached physical monitor (i.e. software-disabled rather than physically unplugged).
+    private static func isDiscoverableDisabledPhysicalDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+        guard !isVirtualPlaceholderDisplay(displayID) else { return false }
+        if isDisplayBuiltin(displayID) || isDisplayOnline(displayID) {
+            return true
+        }
+        guard let dict = displayInfoDictionary(for: displayID) else {
+            return false
+        }
+        if let uuid = dict["kCGDisplayUUID"] as? String,
+           !uuid.isEmpty,
+           uuid != "00000000-0000-0000-0000-000000000000" {
+            return true
+        }
+        // When WindowServer disables an external physical display via CGSConfigureDisplayEnabled(false),
+        // it zeroes kCGDisplayUUID and marks it offline, while physically unplugged slots also retain
+        // stale vendor/model IDs. Check IORegistry hardware attachment to distinguish the two.
+        guard let location = dict["IODisplayLocation"] as? String, !location.isEmpty else {
+            return false
+        }
+        return isHardwareDisplayAttached(atIODisplayLocation: location)
+    }
+    
+    private static func dcpExternalPipeName(from location: String, framebufferEntry: io_registry_entry_t) -> String? {
+        for segment in location.split(separator: "/") {
+            let base = segment.split(separator: "@", maxSplits: 1).first.map(String.init) ?? String(segment)
+            if base.hasPrefix("dispext") {
+                return base
+            }
+        }
+        if framebufferEntry != IO_OBJECT_NULL,
+           let matched = IORegistryEntryCreateCFProperty(framebufferEntry, "IONameMatched" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String {
+            let base = matched.split(separator: ",", maxSplits: 1).first.map(String.init) ?? matched
+            if base.hasPrefix("dispext") {
+                return base
+            }
+        }
+        return nil
+    }
+    
+    private static func isHardwareDisplayAttached(atIODisplayLocation location: String) -> Bool {
+        let entry = IORegistryEntryFromPath(kIOMainPortDefault, location)
+        defer {
+            if entry != IO_OBJECT_NULL {
+                IOObjectRelease(entry)
+            }
+        }
+        
+        // Apple Silicon DCP external display pipes publish DCPAVVideoInterfaceProxy / DCPAVServiceProxy
+        // dynamically on physical plug-in and tear them down on physical unplug, even while disabled.
+        if let pipeName = dcpExternalPipeName(from: location, framebufferEntry: entry) {
+            let token = "/\(pipeName):"
+            for serviceClass in ["DCPAVVideoInterfaceProxy", "DCPAVServiceProxy"] {
+                var iter: io_iterator_t = 0
+                guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(serviceClass), &iter) == KERN_SUCCESS else {
+                    continue
+                }
+                defer { IOObjectRelease(iter) }
+                var pathBuf = [CChar](repeating: 0, count: 1024)
+                while case let service = IOIteratorNext(iter), service != IO_OBJECT_NULL {
+                    defer { IOObjectRelease(service) }
+                    if IORegistryEntryGetPath(service, kIOServicePlane, &pathBuf) == KERN_SUCCESS {
+                        let path = String(cString: pathBuf)
+                        if path.contains(token) {
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
+        
+        // Non-DCP (e.g. Intel IOFramebuffer): an attached external monitor has an IODisplayConnect child.
+        guard entry != IO_OBJECT_NULL else { return false }
+        var childIter: io_iterator_t = 0
+        guard IORegistryEntryGetChildIterator(entry, kIOServicePlane, &childIter) == KERN_SUCCESS else {
+            return false
+        }
+        defer { IOObjectRelease(childIter) }
+        while case let child = IOIteratorNext(childIter), child != IO_OBJECT_NULL {
+            defer { IOObjectRelease(child) }
+            if IOObjectConformsTo(child, "IODisplayConnect") != 0 {
+                return true
+            }
+        }
+        return false
+    }
+    
+    private static func resolveIORegistryProductName(atIODisplayLocation location: String) -> String? {
+        let entry = IORegistryEntryFromPath(kIOMainPortDefault, location)
+        guard entry != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(entry) }
+        if let attrs = IORegistryEntryCreateCFProperty(entry, "DisplayAttributes" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any],
+           let productAttrs = attrs["ProductAttributes"] as? [String: Any],
+           let name = productAttrs["ProductName"] as? String,
+           !name.isEmpty {
+            return name
+        }
+        return nil
     }
     
     private static func isClamshellClosed() -> Bool {
@@ -193,21 +322,26 @@ class DisplaysViewModel: ObservableObject {
         if let screen = NSScreen.screens.first(where: { $0.displayID == displayID }) {
             return screen.localizedName
         }
-        if let createInfo = coreDisplayCreateInfoDictionary,
-           let dict = createInfo(displayID)?.takeRetainedValue() as? [String: Any],
-           let names = dict["DisplayProductName"] as? [String: String] {
-            for lang in Locale.preferredLanguages {
-                let normalized = lang.replacingOccurrences(of: "-", with: "_")
-                if let name = names[normalized], !name.isEmpty { return name }
-                if let prefix = normalized.split(separator: "_").first,
-                   let match = names.first(where: { $0.key.hasPrefix(String(prefix)) && !$0.value.isEmpty }) {
-                    return match.value
+        if let dict = displayInfoDictionary(for: displayID) {
+            if let names = dict["DisplayProductName"] as? [String: String] {
+                for lang in Locale.preferredLanguages {
+                    let normalized = lang.replacingOccurrences(of: "-", with: "_")
+                    if let name = names[normalized], !name.isEmpty { return name }
+                    if let prefix = normalized.split(separator: "_").first,
+                       let match = names.first(where: { $0.key.hasPrefix(String(prefix)) && !$0.value.isEmpty }) {
+                        return match.value
+                    }
                 }
+                if let en = names["en_US"], !en.isEmpty { return en }
+                if let any = names.values.first(where: { !$0.isEmpty }) { return any }
             }
-            if let en = names["en_US"], !en.isEmpty { return en }
-            if let any = names.values.first(where: { !$0.isEmpty }) { return any }
+            if let location = dict["IODisplayLocation"] as? String,
+               !location.isEmpty,
+               let ioName = resolveIORegistryProductName(atIODisplayLocation: location) {
+                return ioName
+            }
         }
-        if CGDisplayIsBuiltin(displayID) != 0 {
+        if isDisplayBuiltin(displayID) {
             return "Built-in Display"
         }
         return "Display \(displayID)"
@@ -247,6 +381,7 @@ class DisplaysViewModel: ObservableObject {
         
         display.state = .disconnected
         unRegisterMirrors(display: display)
+        syncActiveTrackingFromDisplays()
         updateSafetyWatchdog()
     }
 
@@ -267,7 +402,14 @@ class DisplaysViewModel: ObservableObject {
         }
         display.state = .mirrored
         unRegisterMirrors(display: display)
+        syncActiveTrackingFromDisplays()
         updateSafetyWatchdog()
+    }
+    
+    private func syncActiveTrackingFromDisplays() {
+        let active = displays.filter { $0.state == .active }
+        lastUsableActiveIDs = Set(active.map(\.id))
+        lastActiveHadExternal = active.contains { !$0.isBuiltin }
     }
     
     func turnOnDisplay(display: DisplayInfo) throws(DisplayError) {
@@ -293,15 +435,17 @@ class DisplaysViewModel: ObservableObject {
         var allDisplays = [CGDirectDisplayID](repeating: 0, count: 32)
         if CGSGetDisplayList(32, &allDisplays, &allCount) == 0 {
             for displayID in allDisplays.prefix(Int(allCount))
-            where !existingTargetIDs.contains(displayID) && CGDisplayIsActive(displayID) == 0 {
-                if CGDisplayIsBuiltin(displayID) != 0 && clamshellClosed { continue }
-                guard !Self.isVirtualPlaceholderDisplay(displayID) else { continue }
+            where !existingTargetIDs.contains(displayID) && !Self.isDisplayActive(displayID) {
+                let isBuiltin = Self.isDisplayBuiltin(displayID)
+                if isBuiltin && clamshellClosed { continue }
+                guard Self.isDiscoverableDisabledPhysicalDisplay(displayID) else { continue }
                 targets.append(
                     DisplayInfo(
                         id: displayID,
                         name: Self.resolveDisplayName(for: displayID),
                         state: .disconnected,
-                        isPrimary: false
+                        isPrimary: false,
+                        isBuiltin: isBuiltin
                     )
                 )
             }
@@ -317,11 +461,11 @@ class DisplaysViewModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self = self else { return }
             let stillClosed = Self.isClamshellClosed()
-            for display in targets where CGDisplayIsActive(display.id) == 0 {
-                if CGDisplayIsBuiltin(display.id) != 0 && stillClosed { continue }
+            for display in targets where !Self.isDisplayActive(display.id) {
+                if (display.isBuiltin || Self.isDisplayBuiltin(display.id)) && stillClosed { continue }
                 Self.logEvent("resetAllDisplays retry enabling display \(display.id) (\(display.name))")
                 try? self.applyDisplayEnabled(display: display, option: .forSession)
-                if CGDisplayIsActive(display.id) == 0 {
+                if !Self.isDisplayActive(display.id) {
                     try? self.applyDisplayEnabled(display: display, option: .permanently)
                 }
             }
@@ -407,10 +551,12 @@ class DisplaysViewModel: ObservableObject {
         }
         let currentUsableActive = Set(
             activeDisplays.filter {
-                CGDisplayIsOnline($0) != 0 && !Self.isVirtualPlaceholderDisplay($0)
+                Self.isDisplayOnline($0) && !Self.isVirtualPlaceholderDisplay($0)
             }
         )
-        if currentUsableActive.isEmpty || currentUsableActive != lastUsableActiveIDs {
+        let clamshellClosed = Self.isClamshellClosed()
+        let needsDangerousRecovery = currentUsableActive.isEmpty && (!clamshellClosed || lastActiveHadExternal)
+        if needsDangerousRecovery || currentUsableActive != lastUsableActiveIDs {
             handleDisplayReconfiguration(reason: "watchdog")
         }
     }
@@ -453,17 +599,20 @@ class DisplaysViewModel: ObservableObject {
         // Avoid re-entrancy while we are already recovering
         guard !isRecovering else { return }
         
+        let previousHadActiveExternal = lastActiveHadExternal
         fetchDisplays()
         
         let trulyActive = displays.filter { $0.state == .active }
         let softwareDisabled = displays.filter { $0.state.isOff() }
+        let clamshellClosed = Self.isClamshellClosed()
         
         Self.logEvent("reconfig[\(reason)]: active=\(trulyActive.map(\.id)) disabled=\(softwareDisabled.map(\.id)) snapshot=\(Self.describeDisplaySnapshot())")
         
         // Dangerous state: system has 0 usable real active displays while we still hold
         // software-disabled displays (e.g. the last active external monitor was unplugged).
-        // Force recovery so the user is not left with a completely black desktop.
-        if trulyActive.isEmpty && !softwareDisabled.isEmpty {
+        // Skip waking disabled external displays when the user merely closed the lid while
+        // only using the built-in display.
+        if trulyActive.isEmpty && !softwareDisabled.isEmpty && (!clamshellClosed || previousHadActiveExternal) {
             Self.logEvent("Dangerous display state detected (active=0, software-disabled=\(softwareDisabled.count)). Forcing recovery.")
             resetAllDisplays()
         }
@@ -481,11 +630,12 @@ class DisplaysViewModel: ObservableObject {
         let items = allIDs.map { id -> String in
             let v = CGDisplayVendorNumber(id)
             let m = CGDisplayModelNumber(id)
-            let act = CGDisplayIsActive(id) != 0
-            let onl = CGDisplayIsOnline(id) != 0
-            let bi = CGDisplayIsBuiltin(id) != 0
+            let act = isDisplayActive(id)
+            let onl = isDisplayOnline(id)
+            let bi = isDisplayBuiltin(id)
             let vp = isVirtualPlaceholderDisplay(id)
-            return "\(id)(v=0x\(String(v, radix: 16)),m=0x\(String(m, radix: 16)),act=\(act),onl=\(onl),bi=\(bi),virt=\(vp))"
+            let disc = act ? true : isDiscoverableDisabledPhysicalDisplay(id)
+            return "\(id)(v=0x\(String(v, radix: 16)),m=0x\(String(m, radix: 16)),act=\(act),onl=\(onl),bi=\(bi),virt=\(vp),disc=\(disc))"
         }
         return "clamshell=\(isClamshellClosed()) active=\(active) all=[\(items.joined(separator: ", "))]"
     }
@@ -518,10 +668,10 @@ extension DisplaysViewModel {
         try applyDisplayEnabled(display: display, option: .forAppOnly)
         // If the display was disabled outside this app's .forAppOnly scope (e.g. previous session
         // or persisted by WindowServer), escalate to .forSession then .permanently.
-        if CGDisplayIsActive(display.id) == 0 {
+        if !Self.isDisplayActive(display.id) {
             try applyDisplayEnabled(display: display, option: .forSession)
         }
-        if CGDisplayIsActive(display.id) == 0 {
+        if !Self.isDisplayActive(display.id) {
             try applyDisplayEnabled(display: display, option: .permanently)
         }
         display.state = .active

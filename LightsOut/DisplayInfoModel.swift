@@ -24,6 +24,7 @@ enum DisplayState {
 
 class DisplayInfo: ObservableObject, Identifiable, Hashable {
     let id: CGDirectDisplayID
+    let isBuiltin: Bool
     @Published var name: String
     @Published var isPrimary: Bool
     @Published var state: DisplayState {
@@ -34,8 +35,9 @@ class DisplayInfo: ObservableObject, Identifiable, Hashable {
     var mirroredTo: [DisplayInfo] = []
     var mirrorSource: DisplayInfo?
 
-    init(id: CGDirectDisplayID, name: String, state: DisplayState, isPrimary: Bool) {
+    init(id: CGDirectDisplayID, name: String, state: DisplayState, isPrimary: Bool, isBuiltin: Bool = false) {
         self.id = id
+        self.isBuiltin = isBuiltin
         self.name = name
         self.state = state
         self.isPrimary = isPrimary
